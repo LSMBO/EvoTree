@@ -3,7 +3,74 @@ import xml.etree.ElementTree as ET
 import time
 import httpx
 import re
+import threading
 from datetime import datetime
+import config
+
+# =============================================================================
+# NCBI REQUEST HANDLING (rate limiting + retry)
+# =============================================================================
+
+# Without an API key NCBI allows max 3 requests/second: keep a safety margin
+NCBI_MIN_INTERVAL = 0.4  # seconds between two requests
+NCBI_MAX_RETRIES = 5
+NCBI_RETRY_STATUS = {429, 500, 502, 503, 504}
+
+_ncbi_lock = threading.Lock()
+_ncbi_last_request = 0.0
+
+
+class NCBIError(RuntimeError):
+    """NCBI could not be reached or kept refusing requests."""
+
+
+def _require(content, what):
+    """Raise NCBIError if a request returned nothing (all retries failed)."""
+    if content is None:
+        raise NCBIError(f"NCBI did not respond correctly while {what} (see console for details)")
+    return content
+
+
+def _ncbi_wait_turn():
+    """Block until at least NCBI_MIN_INTERVAL has passed since the previous request (thread-safe)."""
+    global _ncbi_last_request
+    with _ncbi_lock:
+        wait = NCBI_MIN_INTERVAL - (time.monotonic() - _ncbi_last_request)
+        if wait > 0:
+            time.sleep(wait)
+        _ncbi_last_request = time.monotonic()
+
+
+def _ncbi_get(url, params, timeout, label):
+    """
+    GET request to NCBI E-utilities, rate limited, retried on 429 / 5xx / network errors
+    with exponential backoff. Returns response content, or None after all retries failed.
+    """
+    for attempt in range(1, NCBI_MAX_RETRIES + 1):
+        _ncbi_wait_turn()
+        try:
+            response = requests.get(url, params=params, timeout=timeout)
+            if response.status_code in NCBI_RETRY_STATUS and attempt < NCBI_MAX_RETRIES:
+                retry_after = response.headers.get('Retry-After', '')
+                delay = float(retry_after) if retry_after.isdigit() else 2 ** attempt
+                print(f"{label}: HTTP {response.status_code}, retry {attempt}/{NCBI_MAX_RETRIES - 1} in {delay:.0f}s")
+                time.sleep(delay)
+                continue
+            response.raise_for_status()
+            return response.content
+        except (requests.exceptions.ConnectionError, requests.exceptions.Timeout) as e:
+            if attempt < NCBI_MAX_RETRIES:
+                delay = 2 ** attempt
+                print(f"{label}: {e.__class__.__name__}, retry {attempt}/{NCBI_MAX_RETRIES - 1} in {delay}s")
+                time.sleep(delay)
+                continue
+            print(f"Error in {label} (gave up after {NCBI_MAX_RETRIES} attempts): {e}")
+            return None
+        except Exception as e:
+            print(f"Error in {label}: {e}")
+            return None
+    return None
+
 
 def ncbi_esearch(query, database, start=0, max_results=500):
     base_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
@@ -16,13 +83,7 @@ def ncbi_esearch(query, database, start=0, max_results=500):
         'email': 'your.email@example.com'
     }
     
-    try:
-        response = requests.get(base_url, params=params, timeout=30)
-        response.raise_for_status()
-        return response.content
-    except Exception as e:
-        print(f"Error in ESearch {database}: {e}")
-        return None
+    return _ncbi_get(base_url, params, timeout=30, label=f"ESearch {database}")
 
 def ncbi_esearch_count(query, database):
     base_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
@@ -34,13 +95,7 @@ def ncbi_esearch_count(query, database):
         'email': 'your.email@example.com'
     }
     
-    try:
-        response = requests.get(base_url, params=params, timeout=30)
-        response.raise_for_status()
-        return response.content
-    except Exception as e:
-        print(f"Error getting {database} count: {e}")
-        return None
+    return _ncbi_get(base_url, params, timeout=30, label=f"ESearch count {database}")
     
 def ncbi_efetch_mrna_genbank(mrna_ids):
     """
@@ -56,13 +111,7 @@ def ncbi_efetch_mrna_genbank(mrna_ids):
         'email': 'your.email@example.com'
     }
     
-    try:
-        response = requests.get(base_url, params=params, timeout=60)
-        response.raise_for_status()
-        return response.content
-    except Exception as e:
-        print(f"Error in EFetch mRNA GenBank: {e}")
-        return None
+    return _ncbi_get(base_url, params, timeout=60, label=f"EFetch mRNA GenBank")
 
 def ncbi_efetch_proteins_genbank(protein_ids):
     """
@@ -78,35 +127,7 @@ def ncbi_efetch_proteins_genbank(protein_ids):
         'email': 'your.email@example.com'
     }
     
-    try:
-        response = requests.get(base_url, params=params, timeout=60)
-        response.raise_for_status()
-        return response.content
-    except Exception as e:
-        print(f"Error in EFetch proteins: {e}")
-        return None
-
-def ncbi_efetch_proteins_fasta(protein_ids):
-    """
-    Retrieve protein details in FASTA format
-    """
-    base_url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
-    params = {
-        'db': 'protein',
-        'id': ','.join(protein_ids),
-        'rettype': 'fasta',
-        'retmode': 'xml',
-        'tool': 'evotree',
-        'email': 'your.email@example.com'
-    }
-    
-    try:
-        response = requests.get(base_url, params=params, timeout=60)
-        response.raise_for_status()
-        return response.content
-    except Exception as e:
-        print(f"Error in EFetch FASTA: {e}")
-        return None
+    return _ncbi_get(base_url, params, timeout=60, label=f"EFetch proteins")
 
 # =============================================================================
 # XML PARSING FUNCTIONS
@@ -255,57 +276,6 @@ def extract_genbank_mrna_info(seq_elem):
         print(f"Error extracting GenBank mRNA: {e}")
         return None
 
-def extract_gene_name_from_definition(definition):
-    """
-    Extract gene name from sequence definition
-    """
-    try:
-        # Common patterns for gene names in definitions
-        patterns = [
-            r'(\w+)\s+(?:gene|mRNA)',
-            r'(\w+)\s+transcript',
-            r'(\w+)\s+protein',
-            r'^(\w+)\s',  # First word
-        ]
-        
-        for pattern in patterns:
-            match = re.search(pattern, definition, re.IGNORECASE)
-            if match:
-                gene_name = match.group(1)
-                # Filter out common non-gene words
-                if gene_name.lower() not in ['complete', 'partial', 'predicted', 'hypothetical', 'unknown']:
-                    return gene_name
-        
-        return None
-        
-    except Exception as e:
-        print(f"Error extracting gene name from definition: {e}")
-        return None
-
-def extract_gene_name_from_features(seq_elem):
-    """
-    Extract gene name from GenBank features
-    """
-    try:
-        features = seq_elem.findall('.//GBFeature')
-        
-        for feature in features:
-            if feature.findtext('GBFeature_key', '') == 'gene':
-                qualifiers = feature.findall('.//GBQualifier')
-                
-                for qualifier in qualifiers:
-                    qual_name = qualifier.findtext('GBQualifier_name', '')
-                    qual_value = qualifier.findtext('GBQualifier_value', '')
-                    
-                    if qual_name == 'gene':
-                        return qual_value
-        
-        return None
-        
-    except Exception as e:
-        print(f"Error extracting gene name from features: {e}")
-        return None
-
 def extract_genbank_taxid(seq_elem):
     """
     Extract taxid from GenBank features
@@ -396,10 +366,10 @@ def build_mrna_query(gene_name, taxid=None):
 # HIGH-LEVEL ORCHESTRATION FUNCTIONS
 # =============================================================================
 
-def search_proteins_by_name(protein_name, taxid=None, max_results=None):
+def search_proteins_by_name(protein_name, taxid=None, max_results=None, progress=None):
     query = build_protein_query(protein_name, taxid)
     # Count first
-    count_xml = ncbi_esearch_count(query, database='protein')
+    count_xml = _require(ncbi_esearch_count(query, database='protein'), "counting proteins")
     total_count = parse_esearch_count(count_xml)
     if total_count == 0:
         return []
@@ -417,7 +387,7 @@ def search_proteins_by_name(protein_name, taxid=None, max_results=None):
         current_batch = min(search_batch_size, actual_max - start)
         
         # Search for IDs
-        search_xml = ncbi_esearch(query, 'protein', start, current_batch)
+        search_xml = _require(ncbi_esearch(query, 'protein', start, current_batch), "searching protein IDs")
         protein_ids = parse_esearch_ids(search_xml)
         
         if protein_ids:
@@ -426,23 +396,23 @@ def search_proteins_by_name(protein_name, taxid=None, max_results=None):
                 chunk_ids = protein_ids[i:i + efetch_batch_size]
                 
                 # Retrieve details for this chunk
-                details_xml = ncbi_efetch_proteins_genbank(chunk_ids)
+                details_xml = _require(ncbi_efetch_proteins_genbank(chunk_ids), "downloading protein details")
                 proteins = parse_genbank_proteins(details_xml)
 
                 relevant_proteins = [p for p in proteins if is_query_in_name(protein_name, p['protein_name'])]
 
                 all_proteins.extend(relevant_proteins)
+                if progress:
+                    progress(min(start + i + len(chunk_ids), actual_max), actual_max)
                 
-                time.sleep(0.3)  # Rate limiting between EFetch calls
         
-        time.sleep(0.5)  # Rate limiting between ESearch calls
     
     return all_proteins
 
-def search_genes_by_name(gene_name, taxid=None, max_results=None):
+def search_genes_by_name(gene_name, taxid=None, max_results=None, progress=None):
     query = build_mrna_query(gene_name, taxid)
     # Count first
-    count_xml = ncbi_esearch_count(query, database='nucleotide')
+    count_xml = _require(ncbi_esearch_count(query, database='nucleotide'), "counting mRNA sequences")
     total_count = parse_esearch_count(count_xml)
     
     if total_count == 0:
@@ -460,7 +430,7 @@ def search_genes_by_name(gene_name, taxid=None, max_results=None):
         current_batch = min(search_batch_size, actual_max - start)
         
         # Search for mRNA IDs in Nucleotide database
-        search_xml = ncbi_esearch(query, 'nucleotide', start, current_batch)
+        search_xml = _require(ncbi_esearch(query, 'nucleotide', start, current_batch), "searching mRNA IDs")
         mrna_ids = parse_esearch_ids(search_xml)
         
         if mrna_ids:
@@ -469,16 +439,16 @@ def search_genes_by_name(gene_name, taxid=None, max_results=None):
                 chunk_ids = mrna_ids[i:i + efetch_batch_size]
                 
                 # Retrieve GenBank details for this chunk
-                details_xml = ncbi_efetch_mrna_genbank(chunk_ids)
+                details_xml = _require(ncbi_efetch_mrna_genbank(chunk_ids), "downloading mRNA details")
                 mrna_sequences = parse_genbank_mrna(details_xml)
 
                 relevant_mrna = [m for m in mrna_sequences if is_query_in_name(gene_name, m['gene_name'])]
 
                 all_mrna.extend(relevant_mrna)
+                if progress:
+                    progress(min(start + i + len(chunk_ids), actual_max), actual_max)
                 
-                time.sleep(0.3)  # Rate limiting between EFetch calls
         
-        time.sleep(0.5)  # Rate limiting between ESearch calls
     
     return all_mrna
 
@@ -486,20 +456,20 @@ def search_genes_by_name(gene_name, taxid=None, max_results=None):
 # MAIN API FUNCTION
 # =============================================================================
 
-def fetch_ncbi_proteins(protein_name, taxid=None, max_results=None):
+def fetch_ncbi_proteins(protein_name, taxid=None, max_results=None, progress=None):
     """
     Fetch proteins by name from NCBI Protein database
     If max_results is None, retrieves ALL available results
     """
-    proteins = search_proteins_by_name(protein_name, taxid, max_results)
+    proteins = search_proteins_by_name(protein_name, taxid, max_results, progress)
     return proteins
 
-def fetch_ncbi_genes(gene_name, taxid=None, max_results=None):
+def fetch_ncbi_genes(gene_name, taxid=None, max_results=None, progress=None):
     """
     Fetch mRNA sequences by gene name from NCBI Nucleotide database
     If max_results is None, retrieves ALL available results
     """
-    mrna_sequences = search_genes_by_name(gene_name, taxid, max_results)
+    mrna_sequences = search_genes_by_name(gene_name, taxid, max_results, progress)
     return mrna_sequences
 
 # =============================================================================
@@ -514,7 +484,7 @@ async def create_ncbi_fasta(selected_data, loading_spinner):
     try:
         async with httpx.AsyncClient(timeout=360000) as client:
             response = await client.post(
-                "http://134.158.151.55/create_ncbi_fasta", 
+                f"{config.API_BASE_URL}/create_ncbi_fasta",
                 json={"selected_data": selected_data, "fasta_file": fasta_file}
             )
             if response.status_code == 200:
@@ -561,11 +531,9 @@ def mrna_from_mrna_accession(mrna_accessions):
                     for mrna in mrna_sequences:
                         found_accessions.add(mrna.get('accession', ''))
                     all_mrna.extend(mrna_sequences)
-                    time.sleep(0.3)
             else:
                 print(f"No IDs found for batch {i//efetch_batch_size + 1}")
             
-            time.sleep(0.5)
             
         except Exception as e:
             print(f"Error processing accession batch {i//efetch_batch_size + 1}: {e}")

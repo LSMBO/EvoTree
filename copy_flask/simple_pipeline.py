@@ -1,16 +1,19 @@
 """
 Simple Pipeline - Exécute les 2 pipelines en une seule requête
 Le serveur gère tout : exécution + génération HTML
+
+Each run is executed in its own detached Python process (python -m evotree.simple_pipeline <run_id>),
+NOT in a thread of the gunicorn worker: gunicorn recycles its workers (--max-requests), which used
+to kill running pipelines silently. Live log of a run: evotree/runs/<run_id>/pipeline.log
 """
 from flask import Blueprint, request, jsonify, send_file
 import os
+import sys
 import json
-import threading
 from datetime import datetime
 from Bio import SeqIO
 from Bio.SeqRecord import SeqRecord
 import subprocess
-import time
 import zipfile
 import shutil
 from .run_card_html import generate_run_card_html
@@ -99,6 +102,36 @@ def read_state(run_id):
     except (json.JSONDecodeError, Exception) as e:
         print(f"Error reading state file {state_file}: {e}")
         return None
+
+def _pid_alive(pid):
+    """True if a process with this PID exists and is not a zombie (Linux)."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            return f.read().rsplit(')', 1)[-1].split()[0] != 'Z'
+    except OSError:
+        return True
+
+def read_state_checked(run_id):
+    """
+    Read state and detect dead runs: if the run is still 'running' but its pipeline process
+    no longer exists (server restart, crash, OOM kill...), mark it as failed instead of
+    leaving it 'running' forever.
+    """
+    state = read_state(run_id)
+    if state and state.get('status') == 'running' and state.get('pid') and not _pid_alive(state['pid']):
+        print(f"[{run_id}] Pipeline process {state['pid']} is gone, marking run as failed")
+        state = update_state(run_id, {
+            "status": "failed",
+            "current_step": f"Error: pipeline process stopped unexpectedly (server restart?) "
+                            f"during: {state.get('current_step', 'unknown step')}",
+        })
+    return state
 
 def run_pipeline_background(run_id, fasta_content, search_params, selection_params):
     """Execute both pipelines in background"""
@@ -402,17 +435,29 @@ def run_full_pipeline():
             'message': 'Failed to create state file'
         }), 500
     
-    # Launch in background thread
-    thread = threading.Thread(
-        target=run_pipeline_background,
-        args=(run_id, fasta_content, search_params, selection_params)
-    )
-    thread.daemon = True
-    thread.start()
-    
-    # Give a tiny moment for the thread to start
-    time.sleep(0.1)
-    
+    # Hand the request over to a detached process (survives gunicorn worker recycling)
+    run_dir = get_run_dir(run_id)
+    with open(os.path.join(run_dir, "request.json"), 'w') as f:
+        json.dump({
+            'fasta_content': fasta_content,
+            'search_params': search_params,
+            'selection_params': selection_params,
+        }, f)
+
+    try:
+        with open(os.path.join(run_dir, "pipeline.log"), 'a') as log:
+            subprocess.Popen(
+                [sys.executable, '-u', '-m', __name__, run_id],
+                cwd=os.getcwd(),
+                stdin=subprocess.DEVNULL,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,  # own session: not affected by signals sent to the worker
+            )
+    except Exception as e:
+        update_state(run_id, {"status": "failed", "current_step": f"Error: could not start pipeline process: {e}"})
+        return jsonify({'status': 'error', 'message': f'Could not start pipeline process: {e}'}), 500
+
     return jsonify({
         'status': 'success',
         'message': 'Pipeline launched',
@@ -422,7 +467,7 @@ def run_full_pipeline():
 @simple_pipeline_bp.route('/get_run_status/<run_id>', methods=['GET'])
 def get_run_status(run_id):
     """Return HTML with run status"""
-    state = read_state(run_id)
+    state = read_state_checked(run_id)
     
     if not state:
         # Return a "starting" message instead of 404
@@ -454,7 +499,7 @@ def list_all_runs():
     for run_id in os.listdir(RUNS_BASE_DIR):
         run_dir = os.path.join(RUNS_BASE_DIR, run_id)
         if os.path.isdir(run_dir):
-            state = read_state(run_id)
+            state = read_state_checked(run_id)
             if state:
                 runs.append(state)
     
@@ -487,7 +532,7 @@ def list_runs_json():
     for run_id in os.listdir(RUNS_BASE_DIR):
         run_dir = os.path.join(RUNS_BASE_DIR, run_id)
         if os.path.isdir(run_dir):
-            state = read_state(run_id)
+            state = read_state_checked(run_id)
             if state:
                 runs.append({
                     'run_id': state.get('run_id'),
@@ -505,7 +550,7 @@ def list_runs_json():
 def get_run_state(run_id):
     """Return the full state.json for a run"""
     try:
-        state = read_state(run_id)
+        state = read_state_checked(run_id)
         if not state:
             return jsonify({"error": "Run not found"}), 404
         
@@ -570,3 +615,30 @@ def delete_run(run_id):
     except Exception as e:
         print(f"Error deleting run {run_id}: {e}")
         return jsonify({"error": str(e)}), 500
+
+
+# =============================================================================
+# DETACHED PIPELINE PROCESS ENTRY POINT
+#   python -u -m evotree.simple_pipeline <run_id>   (started by /run_full_pipeline)
+# =============================================================================
+
+def run_from_request_file(run_id):
+    """Load the request saved by /run_full_pipeline and run both pipelines."""
+    try:
+        request_file = os.path.join(get_run_dir(run_id), "request.json")
+        with open(request_file) as f:
+            req = json.load(f)
+        os.remove(request_file)
+        # PID lets the status routes detect a process that died (see read_state_checked)
+        update_state(run_id, {"pid": os.getpid()})
+        print(f"[{run_id}] Pipeline process started (PID {os.getpid()})")
+    except Exception as e:
+        print(f"[{run_id}] ERROR: could not load pipeline request: {e}")
+        update_state(run_id, {"status": "failed", "current_step": f"Error: could not load pipeline request: {e}"})
+        return
+    run_pipeline_background(run_id, req.get('fasta_content'), req.get('search_params', {}), req.get('selection_params', {}))
+    print(f"[{run_id}] Pipeline process finished")
+
+
+if __name__ == '__main__':
+    run_from_request_file(sys.argv[1])

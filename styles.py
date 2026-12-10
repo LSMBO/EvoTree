@@ -11,13 +11,6 @@ def apply_purple_color(btn):
 def apply_default_color(btn):
     btn.classes('px-6 py-2 h-11 text-white rounded-lg shadow-md text-sm hover:text-base transition-all duration-200')
 
-def apply_custom_color(btn, color):
-    btn.classes('px-6 py-2 h-11 text-white rounded-lg shadow-md text-sm hover:text-base transition-all duration-200')
-    btn.style(f'background-color: {color} !important')
-
-def apply_custom_border_color(card, color):
-    card.style(f'border-color: {color} !important')
-
 def apply_download_icon(btn):
     btn.props('icon=download')
 

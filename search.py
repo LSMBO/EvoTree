@@ -7,6 +7,37 @@ from ncbi import fetch_ncbi_proteins, fetch_ncbi_genes
 
 current_search_task = None
 
+
+def set_status(text):
+    """Progress message shown under the spinner (safe to call from worker threads)."""
+    config.search_status = text
+    if text:
+        print(text)
+
+
+def ncbi_progress(kind):
+    """Progress callback for NCBI downloads, called from the worker thread."""
+    def callback(done, total):
+        set_status(f'NCBI: {done}/{total} {kind} downloaded...')
+    return callback
+
+
+def show_search_error(e):
+    """Replace the spinner by a readable error message (full traceback in console + collapsible)."""
+    tb = traceback.format_exc()
+    print("Full traceback:")
+    print(tb)
+    config.table_container.clear()
+    with config.table_container:
+        ui.label('Search failed').classes('text-2xl font-bold text-red-600')
+        ui.markdown(f'**{type(e).__name__}:** {e}')
+        ui.markdown('External databases (UniProt / NCBI) may be temporarily unavailable '
+                    'or overloaded. Please try again in a few minutes.').classes('text-gray-600')
+        with ui.expansion('Technical details').classes('w-full'):
+            ui.code(tb).classes('w-full')
+    finish_search(success=True)  # Show table container with the error
+    ui.notify(f'Search failed: {e}', color='negative', timeout=10000)
+
 async def search_genes(gene_name, taxonomy_name, selected_rank):
     global current_search_task
     
@@ -28,12 +59,16 @@ async def search_genes(gene_name, taxonomy_name, selected_rank):
         loop = asyncio.get_event_loop()
         
         ui.notify('Searching in NCBI...', color='info')
+        if taxonomy_name:
+            set_status(f'Looking up taxonomy "{taxonomy_name}" in UniProt...')
         taxo = await loop.run_in_executor(None, fetch_taxonomy, taxonomy_name) if taxonomy_name else None
         taxid = taxo['taxid'] if taxo else None
         config.search_params['taxid'] = taxid     
         
         # Fetch genes from NCBI
-        ncbi_genes = await loop.run_in_executor(None, fetch_ncbi_genes, gene_name, taxid)        
+        set_status('Searching mRNA sequences in NCBI (this can take a few minutes)...')
+        ncbi_genes = await loop.run_in_executor(None, fetch_ncbi_genes, gene_name, taxid, None, ncbi_progress('mRNA'))
+        set_status('Resolving taxonomic ranks...')
         ncbi_genes_correct_rank = await update_taxonomic_rank(
             ncbi_genes, gene_rank_dict, selected_rank, 'taxid', 'scientific_name'
         )
@@ -76,19 +111,7 @@ async def search_genes(gene_name, taxonomy_name, selected_rank):
         return {'success': False, 'error': 'Search was cancelled'}
         
     except Exception as e:
-        # Print full traceback to console for debugging
-        print("Full traceback:")
-        print(traceback.format_exc())
-        
-        # Display error in UI
-        config.table_container.clear()
-        error_message = f"**Error:** {str(e)}\n\n**Traceback:**\n```\n{traceback.format_exc()}\n```"
-        with config.table_container:
-            ui.markdown(error_message)
-            
-        # Finish search with error
-        finish_search(success=True)  # Show table with error message
-        
+        show_search_error(e)
         return {'success': False, 'error': str(e)}
 
 async def search_protein(protein_name, taxonomy_name, selected_rank):
@@ -115,15 +138,19 @@ async def search_protein(protein_name, taxonomy_name, selected_rank):
         loop = asyncio.get_event_loop()
         
         # Get taxonomy if specified
+        if taxonomy_name:
+            set_status(f'Looking up taxonomy "{taxonomy_name}" in UniProt...')
         taxo = await loop.run_in_executor(None, fetch_taxonomy, taxonomy_name) if taxonomy_name else None
         taxid = taxo['taxid'] if taxo else None
         config.search_params['taxid'] = taxid
         
         # Search in UniProt
         ui.notify('Searching in UniProtKB...', color='info')
+        set_status('Searching proteins in UniProtKB...')
         uniprot_proteins = await loop.run_in_executor(None, fetch_uniprot_data, protein_name, taxid)
                 
         # Update taxonomic ranks for UniProt proteins
+        set_status('Resolving taxonomic ranks (UniProtKB)...')
         uniprot_proteins_correct_rank = await update_taxonomic_rank(
             uniprot_proteins, protein_rank_dict, selected_rank, 'organism.taxonId', 'organism.scientificName'
         )
@@ -138,7 +165,9 @@ async def search_protein(protein_name, taxonomy_name, selected_rank):
         
         # Search in NCBI
         ui.notify('Searching in NCBI...', color='info')
-        ncbi_proteins = await loop.run_in_executor(None, fetch_ncbi_proteins, protein_name, taxid)
+        set_status('Searching proteins in NCBI (this can take a few minutes)...')
+        ncbi_proteins = await loop.run_in_executor(None, fetch_ncbi_proteins, protein_name, taxid, None, ncbi_progress('proteins'))
+        set_status('Resolving taxonomic ranks (NCBI)...')
         
         # Update taxonomic ranks for NCBI proteins
         ncbi_proteins_correct_rank = await update_taxonomic_rank(
@@ -201,19 +230,7 @@ async def search_protein(protein_name, taxonomy_name, selected_rank):
         return {'success': False, 'error': 'Search was cancelled'}
                     
     except Exception as e:
-        # Print full traceback to console for debugging
-        print("Full traceback:")
-        print(traceback.format_exc())
-        
-        # Display error in UI
-        config.table_container.clear()
-        error_message = f"**Error:** {str(e)}\n\n**Traceback:**\n```\n{traceback.format_exc()}\n```"
-        with config.table_container:
-            ui.markdown(error_message)
-            
-        # Finish search with error
-        finish_search(success=True)  # Show table with error message
-        
+        show_search_error(e)
         return {'success': False, 'error': str(e)}
         
 def reset_search_state():
@@ -232,6 +249,7 @@ def reset_search_state():
     config.all_proteins = []
     
     config.loading_spinner.set_visibility(False)
+    set_status('')
 
 def start_search():
     global current_search_task
@@ -246,6 +264,7 @@ def start_search():
 
 def finish_search(success=True):
     config.loading_spinner.set_visibility(False)
+    set_status('')
     if success:
         config.table_container.set_visibility(True)
 
