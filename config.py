@@ -44,6 +44,7 @@ length_distribution_container = None
 pipeline_container = None
 run_history_container = None
 loading_spinner = None
+search_status = ''  # Progress message displayed under the spinner during a search
 
 # Current run tracking
 current_run_id = None

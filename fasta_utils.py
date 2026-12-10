@@ -1,4 +1,3 @@
-import asyncio
 import httpx
 from nicegui import ui
 from datetime import datetime

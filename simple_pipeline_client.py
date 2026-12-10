@@ -13,10 +13,10 @@ async def launch_full_pipeline():
     """Launch both pipelines with a single request"""
     # Generate run_id
     run_id = datetime.now().strftime("%d%m%Y%H%M%S")
-    config.current_run_id = run_id
     
     # Prepare FASTA content from selected_data
     fasta_content = ""
+    skipped = 0  # entries without sequence
     species_count = {}  # Track sequences per species
     
     if config.current_search_type == 'protein':
@@ -34,6 +34,7 @@ async def launch_full_pipeline():
             # Skip empty sequences
             if not sequence or not sequence.strip():
                 print(f"Warning: Skipping entry {accession} - empty sequence")
+                skipped += 1
                 continue
             
             # Extract organism name
@@ -100,6 +101,7 @@ async def launch_full_pipeline():
             # Skip empty sequences
             if not sequence or not sequence.strip():
                 print(f"Warning: Skipping entry {gene_id} - empty sequence")
+                skipped += 1
                 continue
             
             organism = item.get('organism', item.get('scientific_name', 'Unknown'))
@@ -116,6 +118,16 @@ async def launch_full_pipeline():
             
             header = f">{organism_formatted}_{species_index} {gene_name} {gene_id}"
             fasta_content += f"{header}\n{sequence}\n"
+    
+    # Never send an empty FASTA to the server (the run would only fail there)
+    if not fasta_content:
+        ui.notify(f'Pipeline not launched: none of the {len(config.selected_data)} selected entries has a sequence. '
+                  'Please run the search again.', color='negative', timeout=10000)
+        return None
+    if skipped:
+        ui.notify(f'{skipped} selected entries have no sequence and were left out of the pipeline.',
+                  color='warning', timeout=10000)
+    config.current_run_id = run_id
     
     # Prepare search params
     search_params = {
@@ -165,23 +177,6 @@ async def get_run_status_html(run_id):
         async with httpx.AsyncClient(timeout=10) as client:
             response = await client.get(
                 f"{config.API_BASE_URL}/get_run_status/{run_id}"
-            )
-            
-            if response.status_code == 200:
-                return response.text
-            else:
-                return f"<div style='color: red;'>Error: {response.status_code}</div>"
-                
-    except Exception as e:
-        return f"<div style='color: red;'>Error: {str(e)}</div>"
-
-
-async def get_all_runs_html():
-    """Get HTML of all runs from server"""
-    try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            response = await client.get(
-                f"{config.API_BASE_URL}/list_all_runs"
             )
             
             if response.status_code == 200:

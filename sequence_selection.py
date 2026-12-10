@@ -150,13 +150,6 @@ def initialize_sequence_data():
     config.selected_data = []
     update_custom_buttons()
 
-def restore_database_data():
-    if config.current_search_type == 'gene':
-        config.selected_data = config.ncbi_genes
-    else:
-        config.selected_data = config.all_proteins
-
-
 # =============================================================================
 # FILTER MANAGEMENT
 # =============================================================================
